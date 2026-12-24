@@ -4,6 +4,15 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>up in the air</title>
+    <!-- installable app (PWA): manifest + service worker are served from the app root -->
+    <link rel="manifest" href="{{ request.script_root }}/manifest.webmanifest">
+    <meta name="theme-color" content="#f3eee4">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="up in the air">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <link rel="apple-touch-icon" href="{{ url_for('static', filename='icons/apple-touch-icon.png') }}">
+    <link rel="icon" type="image/png" sizes="192x192" href="{{ url_for('static', filename='icons/icon-192.png') }}">
     <!-- design tokens (CSS variables): colours, type, spacing -->
     <link rel="stylesheet" href="{{ url_for('static', filename='ds/fonts.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='ds/colors.css') }}">
@@ -13,6 +22,7 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <script>
         // script_root carries X-Forwarded-Prefix when served under a path (README: reverse proxy).
+        window.APP_ROOT = '{{ request.script_root }}';
         window.API_BASE_URL = '{{ request.script_root }}/api';
         window.UITA_RADII = {{ radii|list|tojson }};
         window.UITA_DEFAULT_NM = {{ radius|tojson }};
@@ -23,17 +33,19 @@
     <header class="top">
         <div class="brand">
             <span class="wordmark">up in the air</span>
+            <a href="/" class="supernode-link">supernode ↗</a>
             <span class="metaline" id="meta">loading…</span>
         </div>
         <div class="controls">
             <div class="radius">
                 <span class="eyebrow-sm">Within</span>
-                <div class="seg" id="radius" role="group" aria-label="Radius in nautical miles">
-                    {% for r in radii %}<button type="button" data-nm="{{ '%g' % r }}">{{ '%g' % r }}</button>{% endfor %}
+                <div class="seg" id="radius" role="group" aria-label="Radius in miles">
+                    {% for r in radii %}<button type="button" data-nm="{{ '%g' % r }}">{{ '%.1f' % (r * miles_per_nm) }}</button>{% endfor %}
                 </div>
-                <span class="unit">nm</span>
+                <span class="unit">mi</span>
             </div>
             <button type="button" class="btn-ghost" id="poll-now">Poll now ↻</button>
+            <button type="button" class="btn-ghost" id="near-me" hidden>Near me ◎</button>
         </div>
     </header>
 

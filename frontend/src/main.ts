@@ -42,7 +42,7 @@ interface Plane {
 interface Snapshot {
   at: number;
   feed: string;
-  center: { lat: number; lon: number; radius_nm: number };
+  center: { lat: number; lon: number; radius_nm: number; here: boolean };
   refresh_s: number;
   pending: number;
   planes: Plane[];
@@ -53,10 +53,12 @@ interface Snapshot {
 interface ApiError {
   error: string;
   next_in_s?: number;
+  expired?: boolean;
 }
 
 declare global {
   interface Window {
+    APP_ROOT?: string;
     API_BASE_URL?: string;
     UITA_RADII?: number[];
     UITA_DEFAULT_NM?: number;
@@ -73,6 +75,8 @@ const $ = (id: string): HTMLElement => document.getElementById(id) as HTMLElemen
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
+// International nautical mile / international statute mile, both in metres.
+const miles = (nm: number): string => (nm * 1852 / 1609.344).toFixed(1);
 const fmt = (n: number): string => Math.round(n).toLocaleString("en-US");
 function span(sec: number): string {
   const s = Math.max(0, Math.round(sec));
@@ -141,6 +145,17 @@ let asc = true;
 let hover: string | null = null;
 let pin: string | null = null;
 let groundOpen = true;
+
+// "Near me": while set, polls are centered on this phone location instead of
+// the server's LAT/LON. Only an explicit tap asks the feed about it; the timer
+// just lets pending lookups fill in. Not remembered: a reload goes home.
+interface Here {
+  lat: number;
+  lon: number;
+  acc: number; // metres
+}
+let here: Here | null = null;
+let locating = false;
 
 const sel = (): string | null => hover || pin;
 
@@ -224,7 +239,7 @@ const COLS: [SortKey, string, "l" | "r"][] = [
   ["rate", "V/S fpm", "r"],
   ["gs", "GS kt", "r"],
   ["track", "Hdg", "r"],
-  ["dist", "Dist nm", "r"],
+  ["dist", "Dist mi", "r"],
   ["dir", "Dir", "l"],
 ];
 
@@ -247,12 +262,12 @@ function renderStats(air: View[], ground: View[], r: number): void {
   const climbing = air.filter((v) => rate(v) >= 300).length;
   const descending = air.filter((v) => rate(v) <= -300).length;
   const stats = [
-    { label: "In the air", value: String(air.length), unit: "", sub: `within ${r} nm` },
+    { label: "In the air", value: String(air.length), unit: "", sub: `within ${miles(r)} mi` },
     { label: "Ground", value: String(ground.length), unit: "", sub: `${ground.filter((v) => v.p.gs > 3).length} moving` },
     {
       label: "Nearest",
-      value: nearest ? nearest.p.dist_nm.toFixed(1) : "—",
-      unit: nearest ? "nm" : "",
+      value: nearest ? miles(nearest.p.dist_nm) : "—",
+      unit: nearest ? "mi" : "",
       sub: nearest ? `${nearest.flight} · ${nearest.p.dir}` : "nothing airborne",
     },
     {
@@ -280,7 +295,7 @@ function renderPlot(all: View[], r: number): void {
   const rings = [0.25, 0.5, 0.75, 1]
     .map(
       (f) => `<circle class="grid" cx="200" cy="200" r="${180 * f}"></circle>
-        <text class="ring-label" x="196" y="${196 - 180 * f}">${+(r * f).toFixed(2)} nm</text>`,
+        <text class="ring-label" x="196" y="${196 - 180 * f}">${miles(r * f)} mi</text>`,
     )
     .join("");
   const dots = all
@@ -289,7 +304,7 @@ function renderPlot(all: View[], r: number): void {
       const x = 200 + v.x * scale;
       const y = 200 - v.y * scale;
       const t = ((v.p.track ?? 0) * Math.PI) / 180;
-      const len = v.p.ground || v.p.track === null ? 0 : hi ? 20 : 13;
+      const len = v.p.ground || v.p.track === null ? 0 : hi ? 22 : 15;
       const color = hi ? "var(--accent)" : v.p.ground ? "var(--ink-3)" : "var(--ink)";
       const pinned = pin === v.p.hex;
       // pinned: pale green (shows the moment it's pinned, even under the pointer);
@@ -301,10 +316,24 @@ function renderPlot(all: View[], r: number): void {
           : color;
       const ring = pinned ? "var(--pin-edge)" : color;
       const label = v.p.ground && !hi ? "" : v.flight;
+      // heading arrow: a shaft out of the dot ending in a small notched arrowhead
+      let arrow = "";
+      if (len) {
+        const ux = Math.sin(t), uy = -Math.cos(t); // unit vector along the heading
+        const px = -uy, py = ux; // perpendicular
+        const head = hi ? 6.5 : 5; // arrowhead length
+        const half = hi ? 3.5 : 2.75; // arrowhead half-width
+        const tx = x + ux * len, ty = y + uy * len; // tip
+        const bx = tx - ux * head, by = ty - uy * head; // base of the barbs
+        const nx = tx - ux * head * 0.65, ny = ty - uy * head * 0.65; // notch
+        const pt = (a: number, b: number) => `${a.toFixed(1)},${b.toFixed(1)}`;
+        arrow = `<line x1="${x}" y1="${y}" x2="${nx.toFixed(1)}" y2="${ny.toFixed(1)}" stroke="${color}" stroke-width="1.5"></line>
+          <polygon points="${pt(tx, ty)} ${pt(bx + px * half, by + py * half)} ${pt(nx, ny)} ${pt(bx - px * half, by - py * half)}" fill="${color}" stroke="${color}" stroke-width="0.75" stroke-linejoin="round"></polygon>`;
+      }
       return {
         hi,
         svg: `<g class="dot${hi ? " is-sel" : ""}" data-hex="${esc(v.p.hex)}">
-          ${len ? `<line x1="${x}" y1="${y}" x2="${x + Math.sin(t) * len}" y2="${y - Math.cos(t) * len}" stroke="${color}" stroke-width="1.5"></line>` : ""}
+          ${arrow}
           <circle cx="${x}" cy="${y}" r="${hi ? 6 : 4}" fill="${fill}" stroke="${ring}" stroke-width="1.5"></circle>
           <circle cx="${x}" cy="${y}" r="12" fill="transparent"></circle>
           ${label ? `<text class="dot-label" x="${x + 8}" y="${y - 6}" fill="${color}">${esc(label)}</text>` : ""}
@@ -377,7 +406,7 @@ function renderTable(air: View[], none: string): void {
         ? `<div class="flags">${v.flags.map((f) => `<span class="flag${f.alert ? " alert" : ""}">${esc(f.text)}</span>`).join("")}</div>`
         : "";
       return `<div class="trow${p.alert ? " is-alert" : ""}" data-hex="${esc(p.hex)}">
-        <div><div class="flight">${esc(v.flight)}</div><div class="mono">${esc(v.sub)}</div></div>
+        <div><div class="flight"><a href="https://www.flightradar24.com/${esc(encodeURIComponent(v.flight))}/" target="_blank" rel="noopener noreferrer" title="View ${esc(v.flight)} on Flightradar24 (opens in a new tab)">${esc(v.flight)}</a></div><div class="mono">${esc(v.sub)}</div></div>
         <div><div class="cell-main">${esc(v.who)}</div>${flags}</div>
         <div><div class="cell-main${v.routeKnown ? "" : " muted"}" title="${esc(v.routeTitle)}">${esc(v.route)}</div><div class="cell-sub">${esc(v.routeSub)}</div></div>
         <div><div class="cell-main">${esc(v.type)}</div><div class="mono">${esc(v.typeSub)}</div></div>
@@ -387,7 +416,7 @@ function renderTable(air: View[], none: string): void {
         <div class="r num" style="white-space:nowrap">${
           p.track === null ? "—" : `<span class="needle" style="transform:rotate(${p.track}deg)">↑</span> ${p.track}°`
         }</div>
-        <div class="r num dist">${p.dist_nm.toFixed(1)}</div>
+        <div class="r num dist">${miles(p.dist_nm)}</div>
         <div class="muted">${esc(p.dir)}</div>
       </div>`;
     })
@@ -406,7 +435,7 @@ function renderGround(ground: View[]): void {
       return `<div class="gcard">
         <div class="gcard-head">
           <span class="flight">${esc(v.flight)}</span>
-          <span class="gcard-where"><strong>${p.dist_nm.toFixed(1)} nm</strong> <span class="muted">${esc(p.dir)}</span></span>
+          <span class="gcard-where"><strong>${miles(p.dist_nm)} mi</strong> <span class="muted">${esc(p.dir)}</span></span>
         </div>
         <div class="gcard-who">${esc(v.who)}</div>
         <div class="gcard-line">${esc(line)}</div>
@@ -419,7 +448,7 @@ function renderNotice(air: View[], s: Snapshot | null, error = ""): void {
   const notes: string[] = [];
   const alerts = air.filter((v) => v.p.alert);
   for (const a of alerts) {
-    notes.push(`${a.flight} is squawking ${a.p.squawk} (${a.p.alert}), ${a.p.dist_nm.toFixed(1)} nm ${a.p.dir}.`);
+    notes.push(`${a.flight} is squawking ${a.p.squawk} (${a.p.alert}), ${miles(a.p.dist_nm)} mi ${a.p.dir}.`);
   }
   if (error) notes.push(error);
   if (s?.stale_error) notes.push(`The feed didn’t answer, so this is the last good list (${s.stale_error}).`);
@@ -434,6 +463,10 @@ function renderMeta(): void {
   if (!last) return;
   const age = Date.now() / 1000 - last.at;
   const next = (nextAt - Date.now()) / 1000;
+  if (here) {
+    $("meta").textContent = `near you · last poll ${span(age)} ago · ` + (polling || locating ? "updating…" : "Poll now to refresh");
+    return;
+  }
   $("meta").textContent = `last poll ${span(age)} ago · ` + (polling || next <= 0 ? "updating…" : `next in ${span(next)}`);
 }
 
@@ -447,7 +480,7 @@ function render(): void {
   const air = all.filter((v) => !v.p.ground);
   const ground = all.filter((v) => v.p.ground);
   views = { all, air, ground };
-  const none = all.length ? `Nothing in the air within ${r} nm right now.` : `No aircraft within ${r} nm right now.`;
+  const none = all.length ? `Nothing in the air within ${miles(r)} mi right now.` : `No aircraft within ${miles(r)} mi right now.`;
 
   renderNotice(air, s);
   renderStats(air, ground, r);
@@ -457,7 +490,10 @@ function render(): void {
   renderGround(ground);
   applySel();
   $("feed").textContent = s.feed;
-  $("center").textContent = `centered on ${minus(s.center.lat, 3)}, ${minus(s.center.lon, 3)} · radius ${r} nm`;
+  const where = `${minus(s.center.lat, 3)}, ${minus(s.center.lon, 3)}`;
+  $("center").textContent = s.center.here
+    ? `centered on your location, ${where}${here ? ` (±${fmt(here.acc)} m)` : ""} · radius ${miles(r)} mi`
+    : `centered on ${where} · radius ${miles(r)} mi`;
   renderMeta();
 }
 
@@ -467,12 +503,14 @@ function applySel(): void {
   const s = sel();
   document.querySelectorAll<HTMLElement>(".trow[data-hex], .ladder-row[data-hex]").forEach((el) => {
     el.classList.toggle("is-sel", el.dataset.hex === s);
+    el.classList.toggle("is-pinned", el.dataset.hex === pin);
   });
   if (last) renderPlot(views.all, last.center.radius_nm);
 }
 
-function showError(msg: string, retryIn: number): void {
-  const when = `Trying again in ${span(retryIn)}.`;
+/** retryIn null: nothing will retry on its own (the message says what to tap). */
+function showError(msg: string, retryIn: number | null): void {
+  const when = retryIn === null ? "" : `Trying again in ${span(retryIn)}.`;
   if (last) {
     renderNotice(views.air, last, `Couldn’t refresh: ${msg} ${when}`);
     return;
@@ -489,17 +527,25 @@ function showError(msg: string, retryIn: number): void {
 // polling
 // ---------------------------------------------------------------------------
 
+function setBusy(busy: boolean, label = ""): void {
+  const btn = $("poll-now") as HTMLButtonElement;
+  btn.disabled = busy;
+  btn.textContent = busy && label ? label : "Poll now ↻";
+  ($("near-me") as HTMLButtonElement).disabled = busy;
+  $("near-me").textContent = here ? "Back to home ⌂" : "Near me ◎";
+}
+
 async function poll(force = false): Promise<void> {
   if (polling) return;
   polling = true;
-  const btn = $("poll-now") as HTMLButtonElement;
-  btn.disabled = true;
-  if (force) btn.textContent = "Polling…";
+  setBusy(true, force ? "Polling…" : "");
   renderMeta();
-  let wait = 60;
+  let wait: number | null = 60;
   const asked = radius;
+  const askedHere = here;
   try {
-    const q = `?nm=${encodeURIComponent(String(asked))}`;
+    let q = `?nm=${encodeURIComponent(String(asked))}`;
+    if (askedHere) q += `&lat=${askedHere.lat}&lon=${askedHere.lon}`;
     const res = force
       ? await fetch(`${API}/poll${q}`, { method: "POST", cache: "no-store" })
       : await fetch(`${API}/planes${q}`, { cache: "no-store" });
@@ -509,35 +555,112 @@ async function poll(force = false): Promise<void> {
     } catch {
       body = { error: `the server answered HTTP ${res.status}` };
     }
-    if (asked !== radius) {
-      wait = 0; // the radius changed while this was in flight: ask again for the new one
+    if (asked !== radius || askedHere !== here) {
+      wait = 0; // the radius or center changed while this was in flight: ask again for the new one
     } else if ("error" in body) {
-      wait = Math.max(10, body.next_in_s ?? 60);
-      nextAt = Date.now() + wait * 1000;
-      showError(body.error, wait);
+      if (askedHere) {
+        // near me: nothing retries on its own, the next feed call is a tap away
+        wait = null;
+        const msg = body.expired
+          ? "Another location has been polled since; tap Poll now to look here again."
+          : res.status === 429
+            ? `A location was polled moments ago; try Poll now in ${span(body.next_in_s ?? 15)}.`
+            : `Couldn’t poll your location: ${body.error}`;
+        showError(msg, null);
+      } else {
+        wait = Math.max(10, body.next_in_s ?? 60);
+        nextAt = Date.now() + wait * 1000;
+        showError(body.error, wait);
+      }
     } else {
       nextAt = Date.now() + body.next_in_s * 1000;
       last = body;
       polling = false;
       render();
       // lookups fill in from the server's cached feed answer; otherwise wait for the next feed call
-      wait = body.pending ? 5 : body.next_in_s + 2;
+      // (near me never polls the feed on a timer)
+      wait = body.pending ? 5 : askedHere ? null : body.next_in_s + 2;
     }
   } catch (e) {
-    showError(`couldn’t reach the server (${e instanceof Error ? e.message : String(e)}).`, wait);
+    showError(`couldn’t reach the server (${e instanceof Error ? e.message : String(e)}).`, askedHere ? null : wait);
+    if (askedHere) wait = null;
   }
   polling = false;
-  btn.disabled = false;
-  btn.textContent = "Poll now ↻";
+  setBusy(false);
   window.clearTimeout(timer);
-  timer = window.setTimeout(() => void poll(), wait * 1000);
+  if (wait !== null) timer = window.setTimeout(() => void poll(), wait * 1000);
+}
+
+// ---------------------------------------------------------------------------
+// near me: the phone's location (needs HTTPS; browsers refuse it over http)
+// ---------------------------------------------------------------------------
+
+const GEO_ERRORS: Record<number, string> = {
+  1: "Location permission is off for this app. Allow it in the browser’s (or the phone’s) settings, then try again.",
+  2: "The phone couldn’t work out where it is right now.",
+  3: "Finding your location took too long; try again.",
+};
+
+function locate(): Promise<Here | null> {
+  if (!window.isSecureContext) {
+    showError("Your location is only available when the app is opened over https://.", null);
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy }),
+      (err) => {
+        showError(GEO_ERRORS[err.code] ?? `Couldn’t get your location (${err.message}).`, null);
+        resolve(null);
+      },
+      { enableHighAccuracy: true, timeout: 20000, maximumAge: 15000 },
+    );
+  });
+}
+
+/** Find the phone, then ask the feed about planes around it. */
+async function pollHere(): Promise<void> {
+  if (locating || polling) return;
+  locating = true;
+  setBusy(true, "Locating…");
+  renderMeta();
+  const got = await locate();
+  locating = false;
+  if (!got) {
+    setBusy(false);
+    renderMeta();
+    return;
+  }
+  if (!here) hover = pin = null; // switching center: the old pin means nothing here
+  here = got;
+  await poll(true);
+  if (!last?.center.here) {
+    // the first near-me poll failed: the page still shows home, so stay in home mode (the notice says why)
+    here = null;
+    setBusy(false);
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => void poll(), Math.max(5000, nextAt - Date.now() + 2000));
+    renderMeta();
+  }
 }
 
 // ---------------------------------------------------------------------------
 // events
 // ---------------------------------------------------------------------------
 
-$("poll-now").addEventListener("click", () => void poll(true));
+$("poll-now").addEventListener("click", () => void (here ? pollHere() : poll(true)));
+
+if ("geolocation" in navigator) $("near-me").hidden = false;
+$("near-me").addEventListener("click", () => {
+  if (!here) {
+    void pollHere();
+    return;
+  }
+  here = null;
+  hover = pin = null;
+  setBusy(false);
+  void poll();
+});
 
 $("radius").addEventListener("click", (e) => {
   const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-nm]");
@@ -575,6 +698,7 @@ document.addEventListener("mouseover", (e) => {
 // pin on press (not release) so the plot updates the instant the button goes down
 document.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
+  if (e.target instanceof Element && e.target.closest("a")) return;
   const h = hexOf(e.target);
   if (!h) return;
   pin = pin === h ? null : h;
@@ -582,9 +706,19 @@ document.addEventListener("pointerdown", (e) => {
 });
 
 document.addEventListener("visibilitychange", () => {
+  // near me: coming back only refreshes from the server's stored answer; it doesn't ask the feed
   if (document.visibilityState === "visible") void poll();
   else window.clearTimeout(timer);
 });
+
+// installable app: the worker only caches the page shell, never /api/
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register(`${window.APP_ROOT ?? ""}/sw.js`).catch(() => {
+      /* no offline shell; the page still works */
+    });
+  });
+}
 
 markRadius();
 window.setInterval(renderMeta, 1000);

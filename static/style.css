@@ -24,6 +24,8 @@ body { font-size: 14px; }
 }
 .brand { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
 .wordmark { font-family: var(--serif); font-style: italic; font-size: 26px; letter-spacing: -0.015em; line-height: 1; }
+.supernode-link { font-size: 11px; font-weight: 400; letter-spacing: normal; color: var(--ink-3); text-decoration: none; white-space: nowrap; }
+.supernode-link:hover { color: var(--ink); }
 .metaline { font-size: 13px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .controls { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .radius { display: flex; align-items: center; gap: 8px; }
@@ -121,6 +123,7 @@ body { font-size: 14px; }
 }
 .trow.is-sel { background: var(--paper); }
 .trow.is-alert { background: var(--tint-music); }
+.trow.is-pinned, .ladder-row.is-pinned { background: var(--pin); }
 .trow > div { min-width: 0; }
 .cell-main { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cell-sub { font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

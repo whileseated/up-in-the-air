@@ -22,7 +22,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 app = Flask(__name__)
@@ -292,7 +292,7 @@ def num(v: Any) -> float | None:
 _feed_rested_until: dict[str, float] = {}  # feed -> time it may be asked again
 
 
-def fetch_feed() -> tuple[list[dict], str]:
+def fetch_feed(lat: float = LAT, lon: float = LON) -> tuple[list[dict], str]:
     """The aircraft list from the first feed that answers. A feed that
     rate-limits us is left alone until it says it will accept us again; a
     feed that fails otherwise is skipped for a minute. An empty list is an
@@ -302,7 +302,7 @@ def fetch_feed() -> tuple[list[dict], str]:
     order = [f for f in FEEDS if _feed_rested_until.get(f[0], 0) <= now] or list(FEEDS)
     for name, url in order:
         try:
-            data = get_json(url.format(lat=f"{LAT:.4f}", lon=f"{LON:.4f}", nm=f"{MAX_RADIUS_NM:g}"), timeout=6)
+            data = get_json(url.format(lat=f"{lat:.4f}", lon=f"{lon:.4f}", nm=f"{MAX_RADIUS_NM:g}"), timeout=6)
         except Unreachable as e:
             _feed_rested_until[name] = time.time() + (e.retry_after or 60.0)
             errors.append(f"{name}: {e}")
@@ -320,11 +320,11 @@ def fetch_feed() -> tuple[list[dict], str]:
     raise Unreachable("; ".join(errors))
 
 
-def parse(a: dict, radius: float) -> dict | None:
+def parse(a: dict, radius: float, center: tuple[float, float]) -> dict | None:
     lat, lon = num(a.get("lat")), num(a.get("lon"))
     if lat is None or lon is None:
         return None
-    nm, brg = distance_bearing(LAT, LON, lat, lon)
+    nm, brg = distance_bearing(center[0], center[1], lat, lon)
     if nm > radius:
         return None
     alt_raw = a.get("alt_baro")
@@ -363,10 +363,13 @@ def parse(a: dict, radius: float) -> dict | None:
     }
 
 
-def build_snapshot(raw: list, feed: str, at: float, radius: float) -> dict:
-    """The feed's answer from `at`, cut to `radius`, with what adsbdb knows
-    filled in (only planes inside the radius are looked up)."""
-    planes = [p for p in (parse(a, radius) for a in raw if isinstance(a, dict)) if p]
+def build_snapshot(
+    raw: list, feed: str, at: float, radius: float, center: tuple[float, float] = (LAT, LON), here: bool = False
+) -> dict:
+    """The feed's answer from `at`, cut to `radius` around `center`, with what
+    adsbdb knows filled in (only planes inside the radius are looked up).
+    `here` marks a snapshot around a phone's location rather than LAT/LON."""
+    planes = [p for p in (parse(a, radius, center) for a in raw if isinstance(a, dict)) if p]
 
     wanted = []
     for p in planes:
@@ -418,7 +421,7 @@ def build_snapshot(raw: list, feed: str, at: float, radius: float) -> dict:
     return {
         "at": at,
         "feed": feed,
-        "center": {"lat": LAT, "lon": LON, "radius_nm": radius},
+        "center": {"lat": center[0], "lon": center[1], "radius_nm": radius, "here": here},
         "refresh_s": REFRESH_S,
         "pending": pending,
         "planes": planes,
@@ -464,24 +467,125 @@ def snapshot(radius: float, force: bool = False) -> tuple[dict | None, str]:
         return snap, _feed["err"]
 
 
+# "Near me": one extra slot for the feed's answer around a phone's location.
+# It is only ever filled by an explicit poll (never on a timer), and the feed
+# is asked for a location at most once per FORCE_MIN_S, whoever asks.
+_here: dict = {"raw": None, "name": "", "at": 0.0, "center": None}
+_here_snaps: dict[float, dict] = {}
+
+
+class TooSoon(Exception):
+    def __init__(self, wait_s: float):
+        super().__init__(f"a location was polled under {FORCE_MIN_S:g} s ago")
+        self.wait_s = wait_s
+
+
+def here_snapshot(radius: float, center: tuple[float, float], force: bool = False) -> dict | None:
+    """The snapshot around `center` (already rounded by parse_center). With
+    force, ask the feed for it (or reuse an answer for the same spot from the
+    last FORCE_MIN_S). Without force, only the stored answer for that same
+    spot is used (lookups filling in, radius changes); None if there is none.
+    Raises Unreachable when no feed answers, TooSoon when throttled."""
+    with _snap_lock:
+        now = time.time()
+        same = _here["center"] == center
+        if force and not (same and now - _here["at"] < FORCE_MIN_S):
+            if now - _here["at"] < FORCE_MIN_S:
+                raise TooSoon(FORCE_MIN_S - (now - _here["at"]))
+            raw, name = fetch_feed(*center)
+            _here.update(raw=raw, name=name, at=now, center=center)
+            _here_snaps.clear()
+            same = True
+        if not same or _here["raw"] is None:
+            return None
+        snap = _here_snaps.get(radius)
+        if snap is None or snap["pending"]:
+            snap = _here_snaps[radius] = build_snapshot(_here["raw"], _here["name"], _here["at"], radius, center, True)
+        return snap
+
+
+def parse_center(args: Any) -> tuple[float, float] | None:
+    """?lat=&lon= from a phone, rounded to 3 decimals (about 100 m): plenty
+    for a radius of miles, and it lets repeat asks from the same spot reuse
+    one feed answer. None when absent; ValueError when malformed."""
+    if args.get("lat") is None and args.get("lon") is None:
+        return None
+    lat, lon = float(args.get("lat", "")), float(args.get("lon", ""))
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("out of range")
+    return round(lat, 3), round(lon, 3)
+
+
 # --------------------------------------------------------------------------
 # routes
 # --------------------------------------------------------------------------
 
 @app.get("/")
 def index():
-    return render_template("index.html", radius=RADIUS_NM, radii=RADII)
+    return render_template("index.html", radius=RADIUS_NM, radii=RADII, miles_per_nm=1852 / 1609.344)
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    """Relative URLs resolve against this file, so the app installs under
+    whatever path the proxy serves it at (e.g. /up-in-the-air/)."""
+    body = {
+        "id": "./",
+        "name": "up in the air",
+        "short_name": "up in the air",
+        "description": "The aircraft overhead right now.",
+        "start_url": "./",
+        "scope": "./",
+        "display": "standalone",
+        "background_color": "#f3eee4",
+        "theme_color": "#f3eee4",
+        "icons": [
+            {"src": "static/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "static/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+    resp = app.response_class(json.dumps(body), mimetype="application/manifest+json")
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@app.get("/sw.js")
+def service_worker():
+    """Served from the app root (not /static/) so its scope covers the page."""
+    resp = send_from_directory(app.static_folder, "sw.js", mimetype="text/javascript", max_age=0)
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @app.get("/api/planes")
 def api_planes():
-    return planes_response(snapshot(pick_radius(request.args.get("nm"))))
+    return planes_or_here(force=False)
 
 
 @app.post("/api/poll")
 def api_poll():
-    """Ask the feed now (the "poll now" button), at most once per FORCE_MIN_S."""
-    return planes_response(snapshot(pick_radius(request.args.get("nm")), force=True))
+    """Ask the feed now (the "poll now" button), at most once per FORCE_MIN_S.
+    With ?lat=&lon= (the "near me" button), around that point instead."""
+    return planes_or_here(force=True)
+
+
+def planes_or_here(force: bool):
+    radius = pick_radius(request.args.get("nm"))
+    try:
+        center = parse_center(request.args)
+    except ValueError:
+        return jsonify({"error": "lat and lon must be decimal degrees"}), 400
+    if center is None:
+        return planes_response(snapshot(radius, force=force))
+    try:
+        snap = here_snapshot(radius, center, force=force)
+    except TooSoon as e:
+        return jsonify({"error": f"{e}; try again shortly", "next_in_s": math.ceil(e.wait_s)}), 429
+    except Unreachable as e:
+        return jsonify({"error": f"no feed answered: {e}", "next_in_s": round(FEED_RETRY_S)}), 503
+    if snap is None:
+        return jsonify({"error": "that location's list has been replaced; poll again", "expired": True}), 409
+    return jsonify({**snap, "stale_error": "", "next_in_s": 0})
 
 
 def planes_response(got: tuple[dict | None, str]):
