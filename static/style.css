@@ -17,6 +17,16 @@ body { font-size: 14px; }
 .mono { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
 .num { font-variant-numeric: tabular-nums; }
 
+/* ---- installed app: top edge ----
+   iOS 26+ blurs the top of a Home Screen app, header included, unless a solid
+   element is fixed there. It has to be a real element (not ::before), full
+   width, over 10px tall and with an opaque background-color. 12px stays inside
+   the header's 18px top padding, so it covers nothing at rest. */
+.top-edge { display: none; }
+@media (display-mode: standalone) {
+  .top-edge { display: block; position: fixed; top: 0; left: 0; right: 0; height: 12px; z-index: 10; background-color: var(--bg); }
+}
+
 /* ---- header ---- */
 .top {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
